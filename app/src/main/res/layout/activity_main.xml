@@ -156,6 +156,14 @@
             android:progress="45" />
 
         <Button
+            android:id="@+id/btnReverseDirection"
+            android:layout_width="wrap_content"
+            android:layout_height="42dp"
+            android:text="Dir: Normal"
+            android:textSize="12sp"
+            android:layout_marginEnd="6dp" />
+
+        <Button
             android:id="@+id/btnToggle"
             android:layout_width="wrap_content"
             android:layout_height="42dp"
@@ -163,6 +171,13 @@
             android:backgroundTint="#4CAF50"
             android:textColor="#FFFFFF" />
     </LinearLayout>
+
+    <ImageView
+        android:id="@+id/ivDebug"
+        android:layout_width="match_parent"
+        android:layout_height="80dp"
+        android:background="#1E1E1E"
+        android:scaleType="fitCenter" />
 
     <TextView
         android:layout_width="match_parent"

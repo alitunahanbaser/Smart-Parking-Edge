@@ -4,20 +4,20 @@ import time
 import numpy as np
 from PIL import Image
 
-tracked_cars = {}
+tracks = {}
 next_car_id = 1
 entry_count = 0
 exit_count = 0
-counted_ids = set()
-last_event_time = 0.0
+MAX_MISSED = 8
+RECOUNT_SEC = 1.5
+
 
 def reset_counters():
-    global entry_count, exit_count, tracked_cars, counted_ids, last_event_time
+    global entry_count, exit_count
     entry_count = 0
     exit_count = 0
-    tracked_cars.clear()
-    counted_ids.clear()
-    last_event_time = 0.0
+    tracks.clear()
+
 
 def preprocess_frame(jpeg_bytes):
     pil_img = Image.open(io.BytesIO(bytes(jpeg_bytes))).convert("RGB")
@@ -26,6 +26,7 @@ def preprocess_frame(jpeg_bytes):
     img_np = np.array(img_resized, dtype=np.float32) / 255.0
     img_input = np.expand_dims(img_np.transpose(2, 0, 1), axis=0)
     return img_input.tobytes(), w, h
+
 
 def nms_boxes(boxes, scores, iou_thresh=0.45):
     if len(boxes) == 0:
@@ -49,13 +50,23 @@ def nms_boxes(boxes, scores, iou_thresh=0.45):
         order = order[inds + 1]
     return keep
 
-def postprocess_detections(raw_output_bytes, orig_w, orig_h, line_ratio=0.55):
-    global next_car_id, entry_count, exit_count, tracked_cars, counted_ids, last_event_time
+
+def side_of(cy, line_y, margin):
+    if cy > line_y + margin:
+        return 1
+    if cy < line_y - margin:
+        return 0
+    return None
+
+
+def postprocess_detections(raw_output_bytes, orig_w, orig_h, line_ratio=0.55, reverse_direction=False):
+    global next_car_id, entry_count, exit_count
 
     outputs = np.frombuffer(bytes(raw_output_bytes), dtype=np.float32).reshape(1, 84, -1)
     predictions = np.squeeze(outputs).T
 
     line_y = int(orig_h * line_ratio)
+    margin = int(orig_h * 0.03)
     scale_x = orig_w / 320.0
     scale_y = orig_h / 320.0
 
@@ -71,64 +82,82 @@ def postprocess_detections(raw_output_bytes, orig_w, orig_h, line_ratio=0.55):
             scores.append(float(car_conf))
 
     indices = nms_boxes(boxes, scores, 0.45)
-    current_centers = []
+    dets = []
     for i in indices:
         x, y, bw, bh = boxes[i]
-        current_centers.append((x + bw // 2, y + bh // 2, x, y, bw, bh))
+        dets.append((x + bw // 2, y + bh // 2, x, y, bw, bh))
 
-    event_data = None
-    updated_cars = {}
+    now = time.time()
+    events = []
 
-    for cx, cy, x, y, bw, bh in current_centers:
-        matched_id = None
-        for cid, (prev_cx, prev_cy) in tracked_cars.items():
-            if abs(cx - prev_cx) < 150 and abs(cy - prev_cy) < 150:
-                matched_id = cid
-                break
+    pairs = []
+    for tid, t in tracks.items():
+        px = t["cx"] + t["vx"]
+        py = t["cy"] + t["vy"]
+        for i, (cx, cy, x, y, bw, bh) in enumerate(dets):
+            dist = ((cx - px) ** 2 + (cy - py) ** 2) ** 0.5
+            if dist < max(bw, bh) * 1.2:
+                pairs.append((dist, tid, i))
+    pairs.sort()
 
-        if matched_id is None:
-            matched_id = next_car_id
-            next_car_id += 1
-        else:
-            prev_cx, prev_cy = tracked_cars[matched_id]
-            if matched_id not in counted_ids:
-                direction = None
-                if prev_cy < line_y <= cy:
-                    direction = "ENTRY"
-                elif prev_cy > line_y >= cy:
-                    direction = "EXIT"
+    used_t = set()
+    used_d = set()
+    for dist, tid, i in pairs:
+        if tid in used_t or i in used_d:
+            continue
+        used_t.add(tid)
+        used_d.add(i)
+        cx, cy, x, y, bw, bh = dets[i]
+        t = tracks[tid]
+        t["vx"] = cx - t["cx"]
+        t["vy"] = cy - t["cy"]
+        t["cx"] = cx
+        t["cy"] = cy
+        t["missed"] = 0
 
-                if direction is not None:
-                    now = time.time()
+        new_side = side_of(cy, line_y, margin)
+        if new_side is None:
+            continue
+        if t["side"] is None:
+            t["side"] = new_side
+            continue
+        if new_side != t["side"] and now - t["last_count"] > RECOUNT_SEC:
+            moved_down = new_side == 1
+            if moved_down:
+                direction = "EXIT" if reverse_direction else "ENTRY"
+            else:
+                direction = "ENTRY" if reverse_direction else "EXIT"
+            if direction == "ENTRY":
+                entry_count += 1
+            else:
+                exit_count += 1
+            events.append({
+                "direction": direction,
+                "crop": [max(0, x), max(0, y), min(orig_w, x + bw), min(orig_h, y + bh)],
+                "time": time.strftime("%H:%M:%S")
+            })
+            t["side"] = new_side
+            t["last_count"] = now
 
-                    if now - last_event_time < 3.0:
-                        updated_cars[matched_id] = (cx, cy)
-                        continue
-                    last_event_time = now
-                    counted_ids.add(matched_id)
+    for tid in list(tracks.keys()):
+        if tid not in used_t:
+            tracks[tid]["missed"] += 1
+            if tracks[tid]["missed"] > MAX_MISSED:
+                del tracks[tid]
 
-                    if direction == "ENTRY":
-                        entry_count += 1
-                    else:
-                        exit_count += 1
-
-                    event_data = {
-                        "direction": direction,
-                        "crop": [
-                            max(0, x + int(bw * 0.12)),
-                            max(0, y + int(bh * 0.50)),
-                            min(orig_w, x + int(bw * 0.88)),
-                            min(orig_h, y + bh)
-                        ],
-                        "time": time.strftime("%H:%M:%S")
-                    }
-
-        updated_cars[matched_id] = (cx, cy)
-
-    tracked_cars = updated_cars
+    for i, (cx, cy, x, y, bw, bh) in enumerate(dets):
+        if i in used_d:
+            continue
+        tracks[next_car_id] = {
+            "cx": cx, "cy": cy, "vx": 0, "vy": 0,
+            "side": side_of(cy, line_y, margin),
+            "missed": 0, "last_count": 0.0
+        }
+        next_car_id += 1
 
     return json.dumps({
         "entry": entry_count,
         "exit": exit_count,
-        "event": event_data
+        "event": events[0] if events else None,
+        "events": events
     })

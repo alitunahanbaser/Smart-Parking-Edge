@@ -9,7 +9,7 @@ next_car_id = 1
 entry_count = 0
 exit_count = 0
 MAX_MISSED = 8
-RECOUNT_SEC = 1.5
+RECOUNT_SEC = 3
 
 
 def reset_counters():

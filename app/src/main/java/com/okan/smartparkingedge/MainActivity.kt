@@ -40,6 +40,11 @@ class MainActivity : AppCompatActivity() {
 
     private val DEBUG_UI = true
 
+    private val BACKEND_URL = Secrets.BACKEND_URL
+    private lateinit var sender: EventSender
+    private val sendCooldownMap = mutableMapOf<String, Long>()
+    private val SEND_COOLDOWN_MS = 8_000L
+
     private lateinit var tvAvailable: TextView
     private lateinit var tvEntryExit: TextView
     private lateinit var etCapacity: EditText
@@ -80,6 +85,8 @@ class MainActivity : AppCompatActivity() {
 
     private var lastLiveMs = 0L
     private var lastLiveText = ""
+    private var lastGoodPlate: String? = null
+    private var lastGoodMs = 0L
     private val votes = mutableListOf<Pair<Long, String>>()
 
     private val toDigit = mapOf('O' to '0', 'I' to '1', 'B' to '8', 'S' to '5', 'Z' to '2', 'G' to '6')
@@ -110,6 +117,8 @@ class MainActivity : AppCompatActivity() {
         btnReverseDirection = findViewById(R.id.btnReverseDirection)
         tvLogs = findViewById(R.id.tvLogs)
         ivDebug = findViewById(R.id.ivDebug)
+        sender = EventSender(applicationContext, BACKEND_URL, "Gate 1", Secrets.DEVICE_KEY)
+        sender.flush()
 
         if (!DEBUG_UI) ivDebug.visibility = View.GONE
 
@@ -128,9 +137,15 @@ class MainActivity : AppCompatActivity() {
 
                 val env = OrtEnvironment.getEnvironment()
                 val modelBytes = assets.open("yolov8n.onnx").readBytes()
-                val session = env.createSession(modelBytes, OrtSession.SessionOptions())
+                val opts1 = OrtSession.SessionOptions()
+                opts1.setIntraOpNumThreads(4)
+                opts1.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                val session = env.createSession(modelBytes, opts1)
                 val plateBytes = assets.open("plate.onnx").readBytes()
-                val plateSess = env.createSession(plateBytes, OrtSession.SessionOptions())
+                val opts2 = OrtSession.SessionOptions()
+                opts2.setIntraOpNumThreads(4)
+                opts2.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                val plateSess = env.createSession(plateBytes, opts2)
                 ortEnv = env
                 ortSession = session
                 plateSession = plateSess
@@ -190,6 +205,7 @@ class MainActivity : AppCompatActivity() {
                 exitCount = 0
                 plateCooldownMap.clear()
                 clearVotes()
+                sendCooldownMap.clear()
                 lastLiveText = ""
                 updateUI()
                 btnToggle.text = "STOP"
@@ -203,6 +219,23 @@ class MainActivity : AppCompatActivity() {
         btnReverseDirection.setOnClickListener {
             reverseDirection = !reverseDirection
             btnReverseDirection.text = if (reverseDirection) "Dir: Reversed" else "Dir: Normal"
+        }
+
+        if (savedInstanceState != null) {
+            isMonitoring = savedInstanceState.getBoolean("monitoring")
+            entryCount = savedInstanceState.getInt("entry")
+            exitCount = savedInstanceState.getInt("exit")
+            reverseDirection = savedInstanceState.getBoolean("reverse")
+            seekLine.progress = savedInstanceState.getInt("line", 45)
+            logHistory.clear()
+            logHistory.addAll(savedInstanceState.getStringArrayList("logs") ?: arrayListOf())
+            tvLogs.text = logHistory.joinToString("\n")
+            btnReverseDirection.text = if (reverseDirection) "Dir: Reversed" else "Dir: Normal"
+            if (isMonitoring) {
+                btnToggle.text = "STOP"
+                btnToggle.setBackgroundColor(0xFFF44336.toInt())
+            }
+            updateUI()
         }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
@@ -318,29 +351,11 @@ class MainActivity : AppCompatActivity() {
             ).toString()
 
             val json = JSONObject(resStr)
-            val newEntry = json.optInt("entry", entryCount)
-            val newExit = json.optInt("exit", exitCount)
             val eventsArr = json.optJSONArray("events")
             val eventCount = eventsArr?.length() ?: 0
 
-            if (eventCount == 0) liveRead(rotated)
-
-            val entryDiff = (newEntry - entryCount).coerceAtLeast(0)
-            val exitDiff = (newExit - exitCount).coerceAtLeast(0)
-
-            if (entryDiff > 0) {
-                entryCount += entryDiff
-                occupiedCount = (occupiedCount + entryDiff).coerceAtMost(totalCapacity)
-            }
-            if (exitDiff > 0) {
-                exitCount += exitDiff
-                occupiedCount = (occupiedCount - exitDiff).coerceAtLeast(0)
-            }
-            if (entryDiff > 0 || exitDiff > 0) {
-                runOnUiThread {
-                    saveState()
-                    updateUI()
-                }
+            if (eventCount == 0) {
+                liveRead(rotated)
             }
 
             for (k in 0 until eventCount) {
@@ -412,7 +427,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun publishResult(readPlate: String?, raw: String, dir: String, time: String, dbg: String) {
         if (readPlate != null) addVote(readPlate)
-        val plate = voteBest() ?: readPlate
+        val voted = voteBest()
+        val recent = recentPlate()
+        val plate = voted ?: readPlate ?: recent
+        val src = when {
+            voted != null -> "vote"
+            readPlate != null -> "read"
+            recent != null -> "live"
+            else -> "none"
+        }
         val nowMs = System.currentTimeMillis()
         val finalPlate = plate ?: if (raw.isNotEmpty()) "RAW: $raw" else "UNKNOWN"
 
@@ -423,6 +446,22 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             plateCooldownMap[key] = nowMs
+
+            if (dir == "ENTRY") {
+                entryCount++
+                occupiedCount = (occupiedCount + 1).coerceAtMost(totalCapacity)
+            } else {
+                exitCount++
+                occupiedCount = (occupiedCount - 1).coerceAtLeast(0)
+            }
+            saveState()
+            updateUI()
+
+            val lastSent = sendCooldownMap[plate] ?: 0L
+            if (nowMs - lastSent >= SEND_COOLDOWN_MS) {
+                sendCooldownMap[plate] = nowMs
+                sender.enqueue(plate)
+            }
         }
 
         var logSuffix = ""
@@ -436,12 +475,21 @@ class MainActivity : AppCompatActivity() {
                     logSuffix = " (${stayMinutes} min)"
                 }
             }
+        } else {
+            logSuffix = " (not counted)"
         }
 
-        val tag = if (DEBUG_UI) " [$dbg]" else ""
+        val tag = if (DEBUG_UI) " [$dbg $src]" else ""
         logHistory.add(0, "[$time] $dir -> $finalPlate$logSuffix$tag")
         if (logHistory.size > 30) logHistory.removeAt(logHistory.lastIndex)
         tvLogs.text = logHistory.joinToString("\n")
+    }
+
+    private fun recentPlate(): String? {
+        val p = lastGoodPlate ?: return null
+        lastGoodPlate = null
+        if (System.currentTimeMillis() - lastGoodMs > 5000L) return null
+        return p
     }
 
     private fun liveRead(frame: Bitmap) {
@@ -461,7 +509,11 @@ class MainActivity : AppCompatActivity() {
             .addOnSuccessListener { vt ->
                 val p = findPlate(vt.text)
                 android.util.Log.d("LIVE", "read=${vt.text.replace("\n", " ")} plate=$p")
-                if (p != null) addVote(p)
+                if (p != null) {
+                    addVote(p)
+                    lastGoodPlate = p
+                    lastGoodMs = System.currentTimeMillis()
+                }
                 val best = voteBest()
                 if (best != null && best != lastLiveText) {
                     lastLiveText = best
@@ -510,8 +562,38 @@ class MainActivity : AppCompatActivity() {
         return best
     }
 
+    private fun fromTokens(line: String): String? {
+        val tokens = line.split(Regex("[^A-Z0-9]+")).filter { it.isNotEmpty() }
+        var best: String? = null
+        var bestChanged = 99
+        for (i in 0..(tokens.size - 3)) {
+            val a = tokens[i]
+            val b = tokens[i + 1]
+            val c = tokens[i + 2]
+            if (a.length != 2 || b.length !in 1..3 || c.length !in 2..4) continue
+            val s = a + b + c
+            val p = a.map { toDigit[it] ?: it }.joinToString("") +
+                    b.map { toLetter[it] ?: it }.joinToString("") +
+                    c.map { toDigit[it] ?: it }.joinToString("")
+            var changed = 0
+            for (k in p.indices) if (p[k] != s[k]) changed++
+            if (changed <= 2 && trRegex.matches(p) && changed < bestChanged) {
+                best = p
+                bestChanged = changed
+            }
+        }
+        return best
+    }
+
     private fun findPlate(text: String): String? {
-        for (line in text.uppercase().split("\n")) {
+        val lines = text.uppercase().split("\n")
+        for (line in lines) {
+            val t = fromTokens(line)
+            if (t != null) return t
+        }
+        var best: String? = null
+        var bestKey = Int.MAX_VALUE
+        for (line in lines) {
             val base = line.filter { it.isLetterOrDigit() }
             for (skip in 0..2) {
                 if (base.length - skip !in 6..9) continue
@@ -527,11 +609,17 @@ class MainActivity : AppCompatActivity() {
                             nums.map { toDigit[it] ?: it }.joinToString("")
                     var changed = 0
                     for (i in p.indices) if (p[i] != s[i]) changed++
-                    if (changed <= 2 && trRegex.matches(p)) return p
+                    if (changed <= 2 && trRegex.matches(p)) {
+                        val key = changed * 10 + skip
+                        if (key < bestKey) {
+                            bestKey = key
+                            best = p
+                        }
+                    }
                 }
             }
         }
-        return null
+        return best
     }
 
     private fun enhance(src: Bitmap): Bitmap {
@@ -643,6 +731,16 @@ class MainActivity : AppCompatActivity() {
         val available = (totalCapacity - occupiedCount).coerceAtLeast(0)
         tvAvailable.text = "$available / $totalCapacity"
         tvEntryExit.text = "IN: $entryCount  |  OUT: $exitCount"
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("monitoring", isMonitoring)
+        outState.putInt("entry", entryCount)
+        outState.putInt("exit", exitCount)
+        outState.putBoolean("reverse", reverseDirection)
+        outState.putInt("line", seekLine.progress)
+        outState.putStringArrayList("logs", ArrayList(logHistory))
     }
 
     override fun onDestroy() {
